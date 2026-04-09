@@ -74,6 +74,7 @@ def get_dashboard_data(db_path=DB_PATH):
         sessions_all.append({
             "session_id":    r["session_id"][:8],
             "project":       r["project_name"] or "unknown",
+            "first":         (r["first_timestamp"] or "")[:16].replace("T", " "),
             "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
             "last_date":     (r["last_timestamp"] or "")[:10],
             "duration_min":  duration_min,
@@ -230,7 +231,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="section-title">Recent Sessions</div>
     <table>
       <thead><tr>
-        <th>Session</th><th>Project</th><th>Last Active</th><th>Duration</th>
+        <th>Session</th><th>Project</th><th>First Active</th><th>Last Active</th><th>Duration</th>
         <th>Model</th><th>Turns</th><th>Input</th><th>Output</th><th>Est. Cost</th>
       </tr></thead>
       <tbody id="sessions-body"></tbody>
@@ -669,6 +670,7 @@ function renderSessionsTable(sessions) {
     return `<tr>
       <td class="muted" ${s.slug ? '' : 'style="font-family:monospace"'}>${s.slug || (s.session_id + '&hellip;')}</td>
       <td>${s.project}</td>
+      <td class="muted">${s.first}</td>
       <td class="muted">${s.last}</td>
       <td class="muted">${s.duration_min}m</td>
       <td><span class="model-tag">${s.model}</span></td>
