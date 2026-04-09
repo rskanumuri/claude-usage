@@ -32,7 +32,8 @@ def init_db(conn):
             total_cache_read        INTEGER DEFAULT 0,
             total_cache_creation    INTEGER DEFAULT 0,
             model           TEXT,
-            turn_count      INTEGER DEFAULT 0
+            turn_count      INTEGER DEFAULT 0,
+            slug            TEXT
         );
 
         CREATE TABLE IF NOT EXISTS turns (
@@ -59,6 +60,13 @@ def init_db(conn):
         CREATE INDEX IF NOT EXISTS idx_sessions_first ON sessions(first_timestamp);
     """)
     conn.commit()
+
+    # Migration: add slug column for existing databases
+    try:
+        conn.execute("ALTER TABLE sessions ADD COLUMN slug TEXT")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # Column already exists
 
 
 def project_name_from_cwd(cwd):
@@ -99,6 +107,7 @@ def parse_jsonl_file(filepath):
                 timestamp = record.get("timestamp", "")
                 cwd = record.get("cwd", "")
                 git_branch = record.get("gitBranch", "")
+                slug = record.get("slug", "")
 
                 # Update session metadata from any record
                 if session_id not in session_meta:
@@ -109,6 +118,7 @@ def parse_jsonl_file(filepath):
                         "last_timestamp": timestamp,
                         "git_branch": git_branch,
                         "model": None,
+                        "slug": slug,
                     }
                 else:
                     meta = session_meta[session_id]
@@ -118,6 +128,8 @@ def parse_jsonl_file(filepath):
                         meta["last_timestamp"] = timestamp
                     if git_branch and not meta["git_branch"]:
                         meta["git_branch"] = git_branch
+                    if slug and not meta.get("slug"):
+                        meta["slug"] = slug
 
                 if rtype == "assistant":
                     msg = record.get("message", {})
@@ -207,14 +219,14 @@ def upsert_sessions(conn, sessions):
                 INSERT INTO sessions
                     (session_id, project_name, first_timestamp, last_timestamp,
                      git_branch, total_input_tokens, total_output_tokens,
-                     total_cache_read, total_cache_creation, model, turn_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     total_cache_read, total_cache_creation, model, turn_count, slug)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 s["session_id"], s["project_name"], s["first_timestamp"],
                 s["last_timestamp"], s["git_branch"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
-                s["model"], s["turn_count"]
+                s["model"], s["turn_count"], s.get("slug", "")
             ))
         else:
             # Update: add new tokens on top of existing (since we only insert new turns)
@@ -226,13 +238,14 @@ def upsert_sessions(conn, sessions):
                     total_cache_read = total_cache_read + ?,
                     total_cache_creation = total_cache_creation + ?,
                     turn_count = turn_count + ?,
-                    model = COALESCE(?, model)
+                    model = COALESCE(?, model),
+                    slug = COALESCE(?, slug)
                 WHERE session_id = ?
             """, (
                 s["last_timestamp"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
-                s["turn_count"], s["model"],
+                s["turn_count"], s["model"], s.get("slug") or None,
                 s["session_id"]
             ))
 

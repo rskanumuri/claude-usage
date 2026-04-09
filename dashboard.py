@@ -57,7 +57,8 @@ def get_dashboard_data(db_path=DB_PATH):
         SELECT
             session_id, project_name, first_timestamp, last_timestamp,
             total_input_tokens, total_output_tokens,
-            total_cache_read, total_cache_creation, model, turn_count
+            total_cache_read, total_cache_creation, model, turn_count,
+            COALESCE(slug, '') as slug
         FROM sessions
         ORDER BY last_timestamp DESC
     """).fetchall()
@@ -82,6 +83,7 @@ def get_dashboard_data(db_path=DB_PATH):
             "output":        r["total_output_tokens"] or 0,
             "cache_read":    r["total_cache_read"] or 0,
             "cache_creation": r["total_cache_creation"] or 0,
+            "slug":          r["slug"] or "",
         })
 
     conn.close()
@@ -134,6 +136,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .range-btn:last-child { border-right: none; }
   .range-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); }
   .range-btn.active { background: rgba(217,119,87,0.15); color: var(--accent); font-weight: 600; }
+  .custom-range { display: flex; align-items: center; gap: 6px; }
+  .date-input { background: var(--bg); border: 1px solid var(--border); border-radius: 4px; color: var(--text); padding: 3px 8px; font-size: 12px; font-family: inherit; }
+  .date-input:focus { border-color: var(--accent); outline: none; }
+  .date-sep { color: var(--muted); font-size: 12px; }
 
   .container { max-width: 1400px; margin: 0 auto; padding: 24px; }
   .stats-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 16px; margin-bottom: 24px; }
@@ -186,10 +192,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="filter-sep"></div>
   <div class="filter-label">Range</div>
   <div class="range-group">
-    <button class="range-btn" data-range="7d"  onclick="setRange('7d')">7d</button>
-    <button class="range-btn" data-range="30d" onclick="setRange('30d')">30d</button>
-    <button class="range-btn" data-range="90d" onclick="setRange('90d')">90d</button>
-    <button class="range-btn" data-range="all" onclick="setRange('all')">All</button>
+    <button class="range-btn" data-range="today" onclick="setRange('today')">Today</button>
+    <button class="range-btn" data-range="24h"   onclick="setRange('24h')">24h</button>
+    <button class="range-btn" data-range="7d"    onclick="setRange('7d')">7d</button>
+    <button class="range-btn" data-range="30d"   onclick="setRange('30d')">30d</button>
+    <button class="range-btn" data-range="90d"   onclick="setRange('90d')">90d</button>
+    <button class="range-btn" data-range="all"   onclick="setRange('all')">All</button>
+  </div>
+  <div class="filter-sep"></div>
+  <div class="filter-label">Custom</div>
+  <div class="custom-range">
+    <input type="date" id="date-from" class="date-input" title="Start date">
+    <span class="date-sep">to</span>
+    <input type="date" id="date-to" class="date-input" title="End date">
+    <button class="filter-btn" onclick="applyCustomRange()">Apply</button>
+    <button class="filter-btn" id="clear-custom-btn" onclick="clearCustomRange()" style="display:none">Clear</button>
   </div>
 </div>
 
@@ -249,6 +266,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 let rawData = null;
 let selectedModels = new Set();
 let selectedRange = '30d';
+let customFrom = null;
+let customTo = null;
 let charts = {};
 
 // ── Pricing (Anthropic API, April 2026) ────────────────────────────────────
@@ -312,29 +331,74 @@ const TOKEN_COLORS = {
 const MODEL_COLORS = ['#d97757','#4f8ef7','#4ade80','#a78bfa','#fbbf24','#f472b6','#34d399','#60a5fa'];
 
 // ── Time range ─────────────────────────────────────────────────────────────
-const RANGE_LABELS = { '7d': 'Last 7 Days', '30d': 'Last 30 Days', '90d': 'Last 90 Days', 'all': 'All Time' };
-const RANGE_TICKS  = { '7d': 7, '30d': 15, '90d': 13, 'all': 12 };
+const RANGE_LABELS = { 'today': 'Today', '24h': 'Last 24 Hours', '7d': 'Last 7 Days', '30d': 'Last 30 Days', '90d': 'Last 90 Days', 'all': 'All Time', 'custom': 'Custom Range' };
+const RANGE_TICKS  = { 'today': 1, '24h': 2, '7d': 7, '30d': 15, '90d': 13, 'all': 12, 'custom': 12 };
 
-function getRangeCutoff(range) {
-  if (range === 'all') return null;
-  const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
+function getDateRange(range) {
+  const today = new Date().toISOString().slice(0, 10);
+  if (range === 'all') return { from: null, to: null };
+  if (range === 'custom') return { from: customFrom, to: customTo };
+  if (range === 'today') return { from: today, to: today };
+  const days = range === '24h' ? 1 : range === '7d' ? 7 : range === '30d' ? 30 : 90;
   const d = new Date();
   d.setDate(d.getDate() - days);
-  return d.toISOString().slice(0, 10);
+  return { from: d.toISOString().slice(0, 10), to: null };
 }
 
 function readURLRange() {
-  const p = new URLSearchParams(window.location.search).get('range');
-  return ['7d', '30d', '90d', 'all'].includes(p) ? p : '30d';
+  const params = new URLSearchParams(window.location.search);
+  const from = params.get('from');
+  const to = params.get('to');
+  if (from || to) {
+    customFrom = from || null;
+    customTo = to || null;
+    return 'custom';
+  }
+  const p = params.get('range');
+  return ['today', '24h', '7d', '30d', '90d', 'all'].includes(p) ? p : '30d';
 }
 
 function setRange(range) {
   selectedRange = range;
+  if (range !== 'custom') {
+    customFrom = null;
+    customTo = null;
+    document.getElementById('date-from').value = '';
+    document.getElementById('date-to').value = '';
+    document.getElementById('clear-custom-btn').style.display = 'none';
+  }
   document.querySelectorAll('.range-btn').forEach(btn =>
     btn.classList.toggle('active', btn.dataset.range === range)
   );
   updateURL();
   applyFilter();
+}
+
+function applyCustomRange() {
+  const from = document.getElementById('date-from').value;
+  const to = document.getElementById('date-to').value;
+  if (!from && !to) return;
+  customFrom = from || null;
+  customTo = to || null;
+  if (customFrom && customTo && customFrom > customTo) {
+    [customFrom, customTo] = [customTo, customFrom];
+    document.getElementById('date-from').value = customFrom;
+    document.getElementById('date-to').value = customTo;
+  }
+  selectedRange = 'custom';
+  document.querySelectorAll('.range-btn').forEach(btn => btn.classList.remove('active'));
+  document.getElementById('clear-custom-btn').style.display = '';
+  updateURL();
+  applyFilter();
+}
+
+function clearCustomRange() {
+  customFrom = null;
+  customTo = null;
+  document.getElementById('date-from').value = '';
+  document.getElementById('date-to').value = '';
+  document.getElementById('clear-custom-btn').style.display = 'none';
+  setRange('30d');
 }
 
 // ── Model filter ───────────────────────────────────────────────────────────
@@ -401,7 +465,12 @@ function clearAllModels() {
 function updateURL() {
   const allModels = Array.from(document.querySelectorAll('#model-checkboxes input')).map(cb => cb.value);
   const params = new URLSearchParams();
-  if (selectedRange !== '30d') params.set('range', selectedRange);
+  if (selectedRange === 'custom') {
+    if (customFrom) params.set('from', customFrom);
+    if (customTo) params.set('to', customTo);
+  } else if (selectedRange !== '30d') {
+    params.set('range', selectedRange);
+  }
   if (!isDefaultModelSelection(allModels)) params.set('models', Array.from(selectedModels).join(','));
   const search = params.toString() ? '?' + params.toString() : '';
   history.replaceState(null, '', window.location.pathname + search);
@@ -411,11 +480,11 @@ function updateURL() {
 function applyFilter() {
   if (!rawData) return;
 
-  const cutoff = getRangeCutoff(selectedRange);
+  const { from: rangeFrom, to: rangeTo } = getDateRange(selectedRange);
 
   // Filter daily rows by model + date range
   const filteredDaily = rawData.daily_by_model.filter(r =>
-    selectedModels.has(r.model) && (!cutoff || r.day >= cutoff)
+    selectedModels.has(r.model) && (!rangeFrom || r.day >= rangeFrom) && (!rangeTo || r.day <= rangeTo)
   );
 
   // Daily chart: aggregate by day
@@ -444,7 +513,7 @@ function applyFilter() {
 
   // Filter sessions by model + date range
   const filteredSessions = rawData.sessions_all.filter(s =>
-    selectedModels.has(s.model) && (!cutoff || s.last_date >= cutoff)
+    selectedModels.has(s.model) && (!rangeFrom || s.last_date >= rangeFrom) && (!rangeTo || s.last_date <= rangeTo)
   );
 
   // Add session counts into modelMap
@@ -476,7 +545,13 @@ function applyFilter() {
   };
 
   // Update daily chart title
-  document.getElementById('daily-chart-title').textContent = 'Daily Token Usage \u2014 ' + RANGE_LABELS[selectedRange];
+  let rangeTitle = RANGE_LABELS[selectedRange];
+  if (selectedRange === 'custom') {
+    if (customFrom && customTo) rangeTitle = customFrom + ' to ' + customTo;
+    else if (customFrom) rangeTitle = 'From ' + customFrom;
+    else if (customTo) rangeTitle = 'Until ' + customTo;
+  }
+  document.getElementById('daily-chart-title').textContent = 'Daily Token Usage \u2014 ' + rangeTitle;
 
   renderStats(totals);
   renderDailyChart(daily);
@@ -488,7 +563,15 @@ function applyFilter() {
 
 // ── Renderers ──────────────────────────────────────────────────────────────
 function renderStats(t) {
-  const rangeLabel = RANGE_LABELS[selectedRange].toLowerCase();
+  let rangeLabel;
+  if (selectedRange === 'custom') {
+    if (customFrom && customTo) rangeLabel = customFrom + ' to ' + customTo;
+    else if (customFrom) rangeLabel = 'from ' + customFrom;
+    else if (customTo) rangeLabel = 'until ' + customTo;
+    else rangeLabel = 'custom range';
+  } else {
+    rangeLabel = RANGE_LABELS[selectedRange].toLowerCase();
+  }
   const stats = [
     { label: 'Sessions',       value: t.sessions.toLocaleString(), sub: rangeLabel },
     { label: 'Turns',          value: fmt(t.turns),                sub: rangeLabel },
@@ -525,7 +608,7 @@ function renderDailyChart(daily) {
       responsive: true, maintainAspectRatio: false,
       plugins: { legend: { labels: { color: '#8892a4', boxWidth: 12 } } },
       scales: {
-        x: { ticks: { color: '#8892a4', maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: '#2a2d3a' } },
+        x: { ticks: { color: '#8892a4', maxTicksLimit: selectedRange === 'custom' ? Math.min(daily.length, 15) : RANGE_TICKS[selectedRange] }, grid: { color: '#2a2d3a' } },
         y: { ticks: { color: '#8892a4', callback: v => fmt(v) }, grid: { color: '#2a2d3a' } },
       }
     }
@@ -584,7 +667,7 @@ function renderSessionsTable(sessions) {
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     return `<tr>
-      <td class="muted" style="font-family:monospace">${s.session_id}&hellip;</td>
+      <td class="muted" ${s.slug ? '' : 'style="font-family:monospace"'}>${s.slug || (s.session_id + '&hellip;')}</td>
       <td>${s.project}</td>
       <td class="muted">${s.last}</td>
       <td class="muted">${s.duration_min}m</td>
@@ -635,6 +718,12 @@ async function loadData() {
       document.querySelectorAll('.range-btn').forEach(btn =>
         btn.classList.toggle('active', btn.dataset.range === selectedRange)
       );
+      // Restore custom date picker if applicable
+      if (selectedRange === 'custom') {
+        if (customFrom) document.getElementById('date-from').value = customFrom;
+        if (customTo) document.getElementById('date-to').value = customTo;
+        document.getElementById('clear-custom-btn').style.display = '';
+      }
       // Build model filter (reads URL for model selection too)
       buildFilterUI(d.all_models);
     }
