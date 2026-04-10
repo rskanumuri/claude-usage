@@ -30,7 +30,7 @@ def get_dashboard_data(db_path=DB_PATH):
     # ── Daily per-model, ALL history (client filters by range) ────────────────
     daily_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)   as day,
+            substr(datetime(timestamp, 'localtime'), 1, 10) as day,
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
@@ -69,14 +69,20 @@ def get_dashboard_data(db_path=DB_PATH):
             t1 = datetime.fromisoformat(r["first_timestamp"].replace("Z", "+00:00"))
             t2 = datetime.fromisoformat(r["last_timestamp"].replace("Z", "+00:00"))
             duration_min = round((t2 - t1).total_seconds() / 60, 1)
+            local_first = t1.astimezone().strftime("%Y-%m-%d %H:%M")
+            local_last  = t2.astimezone().strftime("%Y-%m-%d %H:%M")
+            local_last_date = t2.astimezone().strftime("%Y-%m-%d")
         except Exception:
             duration_min = 0
+            local_first = (r["first_timestamp"] or "")[:16].replace("T", " ")
+            local_last  = (r["last_timestamp"] or "")[:16].replace("T", " ")
+            local_last_date = (r["last_timestamp"] or "")[:10]
         sessions_all.append({
             "session_id":    r["session_id"][:8],
             "project":       r["project_name"] or "unknown",
-            "first":         (r["first_timestamp"] or "")[:16].replace("T", " "),
-            "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
-            "last_date":     (r["last_timestamp"] or "")[:10],
+            "first":         local_first,
+            "last":          local_last,
+            "last_date":     local_last_date,
             "duration_min":  duration_min,
             "model":         r["model"] or "unknown",
             "turns":         r["turn_count"] or 0,
@@ -335,15 +341,18 @@ const MODEL_COLORS = ['#d97757','#4f8ef7','#4ade80','#a78bfa','#fbbf24','#f472b6
 const RANGE_LABELS = { 'today': 'Today', '24h': 'Last 24 Hours', '7d': 'Last 7 Days', '30d': 'Last 30 Days', '90d': 'Last 90 Days', 'all': 'All Time', 'custom': 'Custom Range' };
 const RANGE_TICKS  = { 'today': 1, '24h': 2, '7d': 7, '30d': 15, '90d': 13, 'all': 12, 'custom': 12 };
 
+function localDateStr(d) {
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+}
 function getDateRange(range) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateStr(new Date());
   if (range === 'all') return { from: null, to: null };
   if (range === 'custom') return { from: customFrom, to: customTo };
   if (range === 'today') return { from: today, to: today };
   const days = range === '24h' ? 1 : range === '7d' ? 7 : range === '30d' ? 30 : 90;
   const d = new Date();
   d.setDate(d.getDate() - days);
-  return { from: d.toISOString().slice(0, 10), to: null };
+  return { from: localDateStr(d), to: null };
 }
 
 function readURLRange() {

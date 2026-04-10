@@ -86,7 +86,7 @@ def cmd_today():
             SUM(cache_creation_tokens) as cc,
             COUNT(*)                   as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE substr(datetime(timestamp, 'localtime'), 1, 10) = ?
         GROUP BY model
         ORDER BY inp + out DESC
     """, (today,)).fetchall()
@@ -94,7 +94,7 @@ def cmd_today():
     sessions = conn.execute("""
         SELECT COUNT(DISTINCT session_id) as cnt
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE substr(datetime(timestamp, 'localtime'), 1, 10) = ?
     """, (today,)).fetchone()
 
     print()
