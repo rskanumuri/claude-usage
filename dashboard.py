@@ -63,25 +63,34 @@ def get_dashboard_data(db_path=DB_PATH):
         ORDER BY last_timestamp DESC
     """).fetchall()
 
+    def parse_ts(s):
+        if not s:
+            return None
+        try:
+            return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except Exception:
+            return None
+
     sessions_all = []
     for r in session_rows:
-        try:
-            t1 = datetime.fromisoformat(r["first_timestamp"].replace("Z", "+00:00"))
-            t2 = datetime.fromisoformat(r["last_timestamp"].replace("Z", "+00:00"))
+        t1 = parse_ts(r["first_timestamp"])
+        t2 = parse_ts(r["last_timestamp"])
+        if t1 and t2:
             duration_min = round((t2 - t1).total_seconds() / 60, 1)
             local_first = t1.astimezone().strftime("%Y-%m-%d %H:%M")
             local_last  = t2.astimezone().strftime("%Y-%m-%d %H:%M")
-            local_last_date = t2.astimezone().strftime("%Y-%m-%d")
-        except Exception:
+            local_first_date = t1.astimezone().strftime("%Y-%m-%d")
+            local_last_date  = t2.astimezone().strftime("%Y-%m-%d")
+        else:
             duration_min = 0
-            local_first = (r["first_timestamp"] or "")[:16].replace("T", " ")
-            local_last  = (r["last_timestamp"] or "")[:16].replace("T", " ")
-            local_last_date = (r["last_timestamp"] or "")[:10]
+            local_first = local_last = ""
+            local_first_date = local_last_date = ""
         sessions_all.append({
             "session_id":    r["session_id"][:8],
             "project":       r["project_name"] or "unknown",
             "first":         local_first,
             "last":          local_last,
+            "first_date":    local_first_date,
             "last_date":     local_last_date,
             "duration_min":  duration_min,
             "model":         r["model"] or "unknown",
@@ -93,12 +102,34 @@ def get_dashboard_data(db_path=DB_PATH):
             "slug":          r["slug"] or "",
         })
 
+    # ── Per-session per-model token splits (for accurate cost on mixed-model sessions) ─
+    sm_rows = conn.execute("""
+        SELECT
+            session_id,
+            COALESCE(model, 'unknown') as model,
+            SUM(input_tokens)          as input,
+            SUM(output_tokens)         as output,
+            SUM(cache_read_tokens)     as cache_read,
+            SUM(cache_creation_tokens) as cache_creation
+        FROM turns
+        GROUP BY session_id, model
+    """).fetchall()
+    session_models = [{
+        "session_id":     r["session_id"][:8],
+        "model":          r["model"],
+        "input":          r["input"] or 0,
+        "output":         r["output"] or 0,
+        "cache_read":     r["cache_read"] or 0,
+        "cache_creation": r["cache_creation"] or 0,
+    } for r in sm_rows]
+
     conn.close()
 
     return {
         "all_models":     all_models,
         "daily_by_model": daily_by_model,
         "sessions_all":   sessions_all,
+        "session_models": session_models,
         "generated_at":   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -229,7 +260,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="chart-wrap"><canvas id="chart-model"></canvas></div>
     </div>
     <div class="chart-card">
-      <h2>Cost by Model</h2>
+      <h2>Cost Share</h2>
       <div class="chart-wrap"><canvas id="chart-cost"></canvas></div>
     </div>
     <div class="chart-card">
@@ -332,6 +363,9 @@ function fmt(n) {
 function fmtCost(c)    { return '$' + c.toFixed(4); }
 function fmtCostBig(c) { return '$' + c.toFixed(2); }
 
+const _HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function escapeHTML(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => _HTML_ESCAPES[c]); }
+
 // ── Chart colors ───────────────────────────────────────────────────────────
 const TOKEN_COLORS = {
   input:          'rgba(79,142,247,0.8)',
@@ -361,9 +395,10 @@ function getDateRange(range) {
 
 function readURLRange() {
   const params = new URLSearchParams(window.location.search);
-  const from = params.get('from');
-  const to = params.get('to');
+  let from = params.get('from');
+  let to = params.get('to');
   if (from || to) {
+    if (from && to && from > to) [from, to] = [to, from];
     customFrom = from || null;
     customTo = to || null;
     return 'custom';
@@ -437,20 +472,25 @@ function isDefaultModelSelection(allModels) {
   return billable.every(m => selectedModels.has(m));
 }
 
-function buildFilterUI(allModels) {
+function renderFilterUI(allModels) {
   const sorted = [...allModels].sort((a, b) => {
     const pa = modelPriority(a), pb = modelPriority(b);
     return pa !== pb ? pa - pb : a.localeCompare(b);
   });
-  selectedModels = readURLModels(allModels);
   const container = document.getElementById('model-checkboxes');
   container.innerHTML = sorted.map(m => {
     const checked = selectedModels.has(m);
-    return `<label class="model-cb-label ${checked ? 'checked' : ''}" data-model="${m}">
-      <input type="checkbox" value="${m}" ${checked ? 'checked' : ''} onchange="onModelToggle(this)">
-      ${m}
+    const safe = escapeHTML(m);
+    return `<label class="model-cb-label ${checked ? 'checked' : ''}" data-model="${safe}">
+      <input type="checkbox" value="${safe}" ${checked ? 'checked' : ''} onchange="onModelToggle(this)">
+      ${safe}
     </label>`;
   }).join('');
+}
+
+function buildFilterUI(allModels) {
+  selectedModels = readURLModels(allModels);
+  renderFilterUI(allModels);
 }
 
 function onModelToggle(cb) {
@@ -525,10 +565,17 @@ function applyFilter() {
     m.turns          += r.turns;
   }
 
-  // Filter sessions by model + date range
-  const filteredSessions = rawData.sessions_all.filter(s =>
-    selectedModels.has(s.model) && (!rangeFrom || s.last_date >= rangeFrom) && (!rangeTo || s.last_date <= rangeTo)
-  );
+  // Filter sessions by model + interval-overlap with [rangeFrom, rangeTo].
+  // A session [first_date, last_date] overlaps the range iff first_date <= rangeTo AND last_date >= rangeFrom.
+  // Falls back to last_date for first_date when unavailable (legacy rows).
+  const filteredSessions = rawData.sessions_all.filter(s => {
+    if (!selectedModels.has(s.model)) return false;
+    const first = s.first_date || s.last_date;
+    const last  = s.last_date;
+    if (rangeTo   && first && first > rangeTo)   return false;
+    if (rangeFrom && last  && last  < rangeFrom) return false;
+    return true;
+  });
 
   // Add session counts into modelMap
   for (const s of filteredSessions) {
@@ -567,12 +614,19 @@ function applyFilter() {
   }
   document.getElementById('daily-chart-title').textContent = 'Daily Token Usage \u2014 ' + rangeTitle;
 
+  // Build per-session cost map (accurate for mixed-model sessions).
+  const sessionCostMap = {};
+  for (const r of (rawData.session_models || [])) {
+    sessionCostMap[r.session_id] = (sessionCostMap[r.session_id] || 0)
+      + calcCost(r.model, r.input, r.output, r.cache_read, r.cache_creation);
+  }
+
   renderStats(totals);
   renderDailyChart(daily);
   renderModelChart(byModel);
   renderCostChart(byModel);
   renderProjectChart(byProject);
-  renderSessionsTable(filteredSessions.slice(0, 20));
+  renderSessionsTable(filteredSessions.slice(0, 20), sessionCostMap);
   renderModelCostTable(byModel);
 }
 
@@ -703,19 +757,22 @@ function renderProjectChart(byProject) {
   });
 }
 
-function renderSessionsTable(sessions) {
+function renderSessionsTable(sessions, sessionCostMap) {
   document.getElementById('sessions-body').innerHTML = sessions.map(s => {
-    const cost = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
-    const costCell = isBillable(s.model)
+    const cost = sessionCostMap[s.session_id] || 0;
+    const costCell = cost > 0
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
+    const idCell = s.slug
+      ? `<td class="muted">${escapeHTML(s.slug)}</td>`
+      : `<td class="muted" style="font-family:monospace">${escapeHTML(s.session_id)}&hellip;</td>`;
     return `<tr>
-      <td class="muted" ${s.slug ? '' : 'style="font-family:monospace"'}>${s.slug || (s.session_id + '&hellip;')}</td>
-      <td>${s.project}</td>
-      <td class="muted">${s.first}</td>
-      <td class="muted">${s.last}</td>
+      ${idCell}
+      <td>${escapeHTML(s.project)}</td>
+      <td class="muted">${escapeHTML(s.first)}</td>
+      <td class="muted">${escapeHTML(s.last)}</td>
       <td class="muted">${s.duration_min}m</td>
-      <td><span class="model-tag">${s.model}</span></td>
+      <td><span class="model-tag">${escapeHTML(s.model)}</span></td>
       <td class="num">${s.turns}</td>
       <td class="num">${fmt(s.input)}</td>
       <td class="num">${fmt(s.output)}</td>
@@ -731,7 +788,7 @@ function renderModelCostTable(byModel) {
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     return `<tr>
-      <td><span class="model-tag">${m.model}</span></td>
+      <td><span class="model-tag">${escapeHTML(m.model)}</span></td>
       <td class="num">${fmt(m.turns)}</td>
       <td class="num">${fmt(m.input)}</td>
       <td class="num">${fmt(m.output)}</td>
@@ -754,6 +811,7 @@ async function loadData() {
     document.getElementById('meta').textContent = 'Updated: ' + d.generated_at + ' \u00b7 Auto-refresh in 30s';
 
     const isFirstLoad = rawData === null;
+    const prevModels = rawData ? new Set(rawData.all_models) : null;
     rawData = d;
 
     if (isFirstLoad) {
@@ -770,6 +828,15 @@ async function loadData() {
       }
       // Build model filter (reads URL for model selection too)
       buildFilterUI(d.all_models);
+    } else {
+      // On refresh, surface models that weren't present at first load.
+      // Billable newcomers are auto-selected so their data shows immediately (matches first-load default).
+      const fresh = d.all_models.filter(m => !prevModels.has(m));
+      if (fresh.length) {
+        for (const m of fresh) if (isBillable(m)) selectedModels.add(m);
+        renderFilterUI(d.all_models);
+        updateURL();
+      }
     }
 
     applyFilter();
