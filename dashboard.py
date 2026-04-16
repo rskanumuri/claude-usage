@@ -229,6 +229,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="chart-wrap"><canvas id="chart-model"></canvas></div>
     </div>
     <div class="chart-card">
+      <h2>Cost by Model</h2>
+      <div class="chart-wrap"><canvas id="chart-cost"></canvas></div>
+    </div>
+    <div class="chart-card">
       <h2>Top Projects by Tokens</h2>
       <div class="chart-wrap"><canvas id="chart-project"></canvas></div>
     </div>
@@ -566,6 +570,7 @@ function applyFilter() {
   renderStats(totals);
   renderDailyChart(daily);
   renderModelChart(byModel);
+  renderCostChart(byModel);
   renderProjectChart(byProject);
   renderSessionsTable(filteredSessions.slice(0, 20));
   renderModelCostTable(byModel);
@@ -640,6 +645,34 @@ function renderModelChart(byModel) {
       plugins: {
         legend: { position: 'bottom', labels: { color: '#8892a4', boxWidth: 12, font: { size: 11 } } },
         tooltip: { callbacks: { label: ctx => ` ${ctx.label}: ${fmt(ctx.raw)} tokens` } }
+      }
+    }
+  });
+}
+
+function renderCostChart(byModel) {
+  const ctx = document.getElementById('chart-cost').getContext('2d');
+  if (charts.cost) charts.cost.destroy();
+  const withCost = byModel
+    .map((m, i) => ({
+      model: m.model,
+      cost:  calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation),
+      color: MODEL_COLORS[i % MODEL_COLORS.length],
+    }))
+    .filter(m => m.cost > 0)
+    .sort((a, b) => b.cost - a.cost);
+  if (!withCost.length) { charts.cost = null; return; }
+  charts.cost = new Chart(ctx, {
+    type: 'doughnut',
+    data: {
+      labels: withCost.map(m => m.model),
+      datasets: [{ data: withCost.map(m => m.cost), backgroundColor: withCost.map(m => m.color), borderWidth: 2, borderColor: '#1a1d27' }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: {
+        legend: { position: 'bottom', labels: { color: '#8892a4', boxWidth: 12, font: { size: 11 } } },
+        tooltip: { callbacks: { label: ctx => ` ${ctx.label}: ${fmtCost(ctx.raw)}` } }
       }
     }
   });
