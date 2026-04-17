@@ -374,7 +374,22 @@ const TOKEN_COLORS = {
   cache_read:     'rgba(74,222,128,0.6)',
   cache_creation: 'rgba(251,191,36,0.6)',
 };
-const MODEL_COLORS = ['#d97757','#4f8ef7','#4ade80','#a78bfa','#fbbf24','#f472b6','#34d399','#60a5fa'];
+const MODEL_COLORS = ['#d97757','#4ade80','#4f8ef7','#a78bfa','#fbbf24','#f472b6','#34d399','#60a5fa'];
+
+let modelColorMap = {};
+
+function rebuildModelColorMap(allModels) {
+  const sorted = [...allModels].sort((a, b) => {
+    const pa = modelPriority(a), pb = modelPriority(b);
+    return pa !== pb ? pa - pb : b.localeCompare(a);
+  });
+  modelColorMap = {};
+  sorted.forEach((m, i) => { modelColorMap[m] = MODEL_COLORS[i % MODEL_COLORS.length]; });
+}
+
+function modelColor(model) {
+  return modelColorMap[model] || MODEL_COLORS[0];
+}
 
 // ── Time range ─────────────────────────────────────────────────────────────
 const RANGE_LABELS = { 'today': 'Today', '24h': 'Last 24 Hours', '7d': 'Last 7 Days', '30d': 'Last 30 Days', '90d': 'Last 90 Days', 'all': 'All Time', 'custom': 'Custom Range' };
@@ -693,7 +708,7 @@ function renderModelChart(byModel) {
     type: 'doughnut',
     data: {
       labels: byModel.map(m => m.model),
-      datasets: [{ data: byModel.map(m => m.input + m.output), backgroundColor: MODEL_COLORS, borderWidth: 2, borderColor: '#1a1d27' }]
+      datasets: [{ data: byModel.map(m => m.input + m.output), backgroundColor: byModel.map(m => modelColor(m.model)), borderWidth: 2, borderColor: '#1a1d27' }]
     },
     options: {
       responsive: true, maintainAspectRatio: false,
@@ -709,10 +724,10 @@ function renderCostChart(byModel) {
   const ctx = document.getElementById('chart-cost').getContext('2d');
   if (charts.cost) charts.cost.destroy();
   const withCost = byModel
-    .map((m, i) => ({
+    .map(m => ({
       model: m.model,
       cost:  calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation),
-      color: MODEL_COLORS[i % MODEL_COLORS.length],
+      color: modelColor(m.model),
     }))
     .filter(m => m.cost > 0)
     .sort((a, b) => b.cost - a.cost);
@@ -814,6 +829,7 @@ async function loadData() {
     const isFirstLoad = rawData === null;
     const prevModels = rawData ? new Set(rawData.all_models) : null;
     rawData = d;
+    rebuildModelColorMap(d.all_models);
 
     if (isFirstLoad) {
       // Restore range from URL, mark active button
